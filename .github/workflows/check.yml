@@ -1,0 +1,16 @@
+name: macOS checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          for script in *.command; do bash -n "$script"; done
+          /usr/bin/python3 -I -B -m unittest discover -s tests -v
+          ./Build.command
+          codesign --verify --strict "build/Open in Google for macOS.app"
