@@ -5,8 +5,12 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin
 umask 077
 name='Open in Google for macOS'
 app="$HOME/Applications/$name.app"
-bin="$app/Contents/MacOS/OpenInGoogle"
-config="$HOME/Library/Application Support/$name/rclone.conf"
+support="$HOME/Library/Application Support/$name"
+config="$support/rclone.conf"
+service="$HOME/Library/Services/Open in Google.workflow"
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --reconnect ) ]]; then
+    echo 'Usage / 用法: bash Install.command [--reconnect]' >&2; exit 2
+fi
 if (( EUID == 0 )); then echo 'Run as your own user / 请勿用 sudo 运行'; exit 1; fi
 if (( $(sw_vers -productVersion | cut -d. -f1) < 12 )); then
     echo 'Requires macOS 12 or later / 需要 macOS 12 或更高版本'; exit 1
@@ -16,7 +20,14 @@ if ! xcode-select -p >/dev/null 2>&1; then
     echo 'xcode-select --install'
     exit 1
 fi
-if [[ ! -x /opt/homebrew/bin/rclone && ! -x /usr/local/bin/rclone ]]; then
+if [[ -L "$support" || -L "$config" || -L "$support/Backups" ]]; then
+    echo 'Unexpected settings symlink / 设置目录或文件是符号链接，已停止。'; exit 1
+fi
+if [[ -L "$service" ]] || { [[ -e "$service" ]] && ! diff -qr "Open in Google.workflow" "$service"; }; then
+    echo 'Existing Quick Action differs. Left untouched. / 已有同名快速操作，未覆盖。'
+    exit 1
+fi
+if [[ ! -x "$support/bin/rclone" && ! -x /opt/homebrew/bin/rclone && ! -x /usr/local/bin/rclone ]]; then
     if ! command -v brew >/dev/null 2>&1; then
         echo 'Install rclone in /opt/homebrew/bin or /usr/local/bin and rerun.'
         echo '请先将 rclone 安装到上述目录，再重新运行。'
@@ -27,44 +38,76 @@ if [[ ! -x /opt/homebrew/bin/rclone && ! -x /usr/local/bin/rclone ]]; then
     (umask 022; brew install rclone)
 fi
 
-if [[ -e "$app" || -L "$app" ]]; then
-    if [[ -L "$app" || ! -x "$bin" ]] ||
-        [[ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" != io.github.open-in-google-macos.launcher ]]; then
-        echo "Refusing to replace another app / 已有同名应用，未覆盖 $app"; exit 1
-    fi
-    codesign --verify --strict "$app"
-    echo 'Reusing installed version. To upgrade, uninstall first.'
-    echo '将重新配置已安装的版本。如需升级，请先卸载。'
-else
-    mkdir -p "$HOME/Applications"
-    staging=$(mktemp -d "$HOME/Applications/.open-in-google.XXXXXXXX")
-    /bin/bash ./Build.command "$staging"
-    mv -n "$staging/$name.app" "$app"
-    rmdir "$staging"
-fi
-
 echo 'Opening a file with this app uploads it to Google Drive. Edits stay in the cloud.'
 echo '使用本应用打开文件会自动上传到 Google 云端硬盘，编辑仅保存在云端。'
-if [[ ! -s "$config" ]]; then
-    /usr/bin/python3 -I -B "$app/Contents/Resources/engine.py" --setup
-else
-    read -r -p 'Reconnect Google account? / 重新授权 Google 账号？ [y/N] ' reconnect
-    if [[ "$reconnect" == y || "$reconnect" == Y ]]; then
-        /usr/bin/python3 -I -B "$app/Contents/Resources/engine.py" --setup
-    fi
+if [[ -s "$config" && "${1:-}" != --reconnect ]]; then
+    /usr/bin/python3 -I -B src/engine.py --check-config
 fi
 
-/usr/bin/python3 -I -B "$app/Contents/Resources/engine.py" --check-config
-service="$HOME/Library/Services/Open in Google.workflow"
-mkdir -p "$HOME/Library/Services"
-if [[ -e "$service" || -L "$service" ]]; then
-    if [[ -L "$service" ]] || ! diff -qr "Open in Google.workflow" "$service"; then
-        echo 'Existing Quick Action differs. Left untouched. / 已有同名快速操作，未覆盖。'
-        exit 1
-    fi
-else
-    cp -R "Open in Google.workflow" "$service"
+# Keep staging hidden on the destination volume. Only the installed app remains
+# discoverable. The rollback archive contains the old app, never account settings.
+/usr/bin/python3 -I -B - "$app" "$support" <<'UPGRADE'
+import ctypes
+import os
+from pathlib import Path
+import plistlib
+from subprocess import run
+import sys
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+
+app, support = map(Path, sys.argv[1:])
+source = plistlib.loads(Path("src/Info.plist").read_bytes())
+upgrade = app.exists()
+if app.is_symlink():
+    sys.exit("Unexpected app symlink / 应用路径是符号链接，已停止。")
+if upgrade:
+    old = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    if old.get("CFBundleIdentifier") != source["CFBundleIdentifier"]:
+        sys.exit("Existing app differs / 同名应用不匹配，未覆盖。")
+    run(["codesign", "--verify", "--strict", app], check=True)
+    if int(old["CFBundleVersion"]) > int(source["CFBundleVersion"]):
+        sys.exit("A newer version is installed / 已安装更高版本，未降级。")
+    if old["CFBundleVersion"] == source["CFBundleVersion"]:
+        print("Already installed / 已安装当前版本")
+        sys.exit(0)
+
+app.parent.mkdir(exist_ok=True)
+with TemporaryDirectory(prefix=".oig-", suffix=".noindex", dir=app.parent) as stage:
+    run(["/bin/bash", "./Build.command", stage], check=True)
+    candidate = Path(stage) / app.name
+    if upgrade:
+        backups = support / "Backups"
+        backups.mkdir(exist_ok=True, mode=0o700)
+        with NamedTemporaryFile(prefix="Open-in-Google-", suffix=".zip",
+                                dir=backups, delete=False) as dest:
+            archive = dest.name
+        run(["ditto", "-c", "-k", "--keepParent", app, archive], check=True)
+        run(["unzip", "-tqq", archive], check=True)
+        print("Backup / 备份", archive, flush=True)
+
+    # macOS renamex_np moves both bundles atomically, or neither on error.
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    swap, exclusive = 2, 4
+    def move(origin, target, flags):
+        if rename(os.fsencode(origin), os.fsencode(target), flags):
+            raise OSError(ctypes.get_errno(), "Could not switch versions / 无法切换版本")
+    move(candidate, app, swap if upgrade else exclusive)
+    try:
+        run(["codesign", "--verify", "--strict", app], check=True)
+    except BaseException:
+        move(app, candidate, swap if upgrade else exclusive)
+        raise
+UPGRADE
+
+if [[ ! -s "$config" || "${1:-}" == --reconnect ]]; then
+    /usr/bin/python3 -I -B src/engine.py --setup
 fi
-/System/Library/CoreServices/pbs -update || true
+/usr/bin/python3 -I -B src/engine.py --check-config
+
+if [[ ! -e "$service" && ! -L "$service" ]]; then
+    mkdir -p "$HOME/Library/Services"
+    cp -R "Open in Google.workflow" "$service"
+    /System/Library/CoreServices/pbs -update || true
+fi
 echo 'Right-click → Quick Actions → Open in Google. Default applications unchanged.'
 echo '右键 → 快速操作 → Open in Google。原默认应用保持不变。'

@@ -44,7 +44,7 @@ class ImportTests(unittest.TestCase):
     def test_ambiguous_cloud_names(self):
         self.listing = [dict(Name="a.docx", Size=-1, ID=x) for x in ("one","two")]
         with self.assertRaises(engine.ImportFailure):
-            engine.lookup("a", "document", ".docx")
+            engine.lookup("a", ".docx")
 
     def remote(self, cmd, **kwargs):
         self.assertEqual(cmd[:2], ["/fake/rclone", "--config"])
@@ -62,7 +62,7 @@ class ImportTests(unittest.TestCase):
         elif args[0] == "mkdir":
             self.assertEqual(args[1], engine.FOLDER)
         elif args[0] == "lsjson":
-            self.assertEqual(args[1:], [engine.FOLDER, "--files-only"])
+            self.assertEqual(args[1:], [engine.FOLDER, "--files-only", "--no-modtime", "--no-mimetype"])
             output = json.dumps(self.listing).encode()
         elif args[0] == "copyto":
             self.assertIn("--immutable", args)
@@ -109,6 +109,100 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(self.stdout.getvalue().count("file-1/edit"), 2)
         self.browser.assert_not_called()
 
+    def test_hot_open_avoids_network_staging_and_lock(self):
+        path = self.sample()
+        self.assertEqual(engine.main([str(path)]), 0)
+        self.runner.reset_mock()
+        with patch.object(engine, "acquire", side_effect=AssertionError), \
+                patch.object(engine.tempfile, "TemporaryDirectory", side_effect=AssertionError):
+            self.assertEqual(engine.main(["--progress", "--", str(path)]), 0)
+        self.runner.assert_not_called()
+        self.assertEqual(self.browser.call_count, 2)
+        self.assertEqual(self.stderr.getvalue().splitlines(),
+                         ["OIG_PROGRESS checking", "OIG_PROGRESS opening"])
+        cache = engine.cache_path()
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("dummy", cache.read_text())
+        self.assertNotIn(path.name, cache.read_text())
+
+    def test_refresh_replaces_stale_id(self):
+        path = str(self.sample())
+        self.assertEqual(engine.main([path]), 0)
+        self.listing[0]["ID"] = "replacement"
+        self.assertEqual(engine.main(["--refresh", path]), 0)
+        self.runner.reset_mock()
+        self.assertEqual(engine.main([path]), 0)
+        self.runner.assert_not_called()
+        self.assertIn("replacement/edit", self.browser.call_args.args[0][1])
+        self.assertEqual(len(self.uploads), 1)
+
+    def test_tamper_rejected_and_invalid_id_cannot_redirect(self):
+        path = self.sample()
+        self.assertEqual(engine.main([str(path)]), 0)
+        cache = engine.cache_path()
+        cache.write_bytes(cache.read_bytes().replace(b"file-1", b"other-file"))
+        self.assertEqual(engine.main([str(path)]), 0)
+        self.assertIn("file-1/edit", self.browser.call_args.args[0][1])
+        engine.write_cache(engine.check_config(self.config),
+                           {engine.snapshot(path): "../evil?redirect"})
+        self.assertEqual(engine.main([str(path)]), 0)
+        self.assertIn("file-1/edit", self.browser.call_args.args[0][1])
+
+    def test_reauth_and_bad_scope_clear_cache(self):
+        path = str(self.sample())
+        self.assertEqual(engine.main([path]), 0)
+        self.assertEqual(engine.main(["--setup"]), 0)
+        self.assertFalse(engine.cache_path().exists())
+        self.assertEqual(engine.main([path]), 0)
+        self.config.write_text("[personal]\ntype=drive\nscope=drive\ntoken=dummy")
+        self.assertEqual(engine.main([path]), 1)
+        self.assertFalse(engine.cache_path().exists())
+
+    def test_rotating_access_token_and_switching_account(self):
+        def set_tokens(refresh, access):
+            token = json.dumps(dict(refresh_token=refresh, access_token=access))
+            self.config.write_text("[personal]\ntype=drive\nscope=drive.file\ntoken=" + token)
+        path = str(self.sample())
+        set_tokens("first", "old")
+        self.assertEqual(engine.main([path]), 0)
+        set_tokens("first", "new")
+        self.runner.reset_mock()
+        self.assertEqual(engine.main([path]), 0)
+        self.runner.assert_not_called()
+        set_tokens("second", "another")
+        self.listing.clear()
+        self.assertEqual(engine.main([path]), 0)
+        self.assertEqual(len(self.uploads), 2)
+        self.assertIn("file-2/edit", self.browser.call_args.args[0][1])
+
+    def test_batch_reuses_post_upload_listing(self):
+        self.runner.reset_mock()
+        paths = [str(self.sample("a.csv")), str(self.sample("b.doc"))]
+        self.assertEqual(engine.main(["--progress", *paths]), 0)
+        self.assertEqual(self.runner.call_count, 5)
+        self.assertEqual(self.stderr.getvalue().count("OIG_PROGRESS uploading"), 2)
+        self.assertNotIn("a.csv", self.stderr.getvalue())
+
+    def test_concurrent_writer_double_check(self):
+        path = self.sample()
+        def concurrent(*args):
+            engine.write_cache(engine.check_config(self.config),
+                               {engine.snapshot(path): "concurrent"})
+        self.runner.reset_mock()
+        with patch.object(engine, "acquire", side_effect=concurrent):
+            self.assertEqual(engine.main([str(path)]), 0)
+        self.runner.assert_not_called()
+        self.assertIn("concurrent/edit", self.browser.call_args.args[0][1])
+
+    def test_change_before_upload_stops_transfer(self):
+        path = self.sample()
+        def update():
+            path.write_bytes(b"changed")
+            return []
+        with patch.object(engine, "list_files", side_effect=update):
+            self.assertEqual(engine.main([str(path)]), 1)
+        self.assertFalse(self.uploads)
+
     def test_reject_unsafe_files_but_continue_batch(self):
         safe = self.sample()
         link = self.root / "alias.csv"
@@ -144,9 +238,9 @@ class ImportTests(unittest.TestCase):
         path = str(self.sample())
         self.assertEqual(engine.main(["--test", path]), 0)
         self.listing[0]["Size"] = 30
-        self.assertEqual(engine.main([path]), 1)
+        self.assertEqual(engine.main(["--refresh", path]), 1)
         self.listing[0].update(Size=-1, ID="../path?redirect")
-        self.assertEqual(engine.main([path]), 1)
+        self.assertEqual(engine.main(["--refresh", path]), 1)
         self.browser.assert_not_called()
         self.assertEqual(len(self.uploads), 1)
 

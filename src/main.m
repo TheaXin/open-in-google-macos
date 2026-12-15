@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <unistd.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 static NSArray<NSString *> *formats(void) {
@@ -23,6 +24,42 @@ static void message(NSString *text) {
 @end
 
 @implementation Launcher
+// The engine emits fixed, non-sensitive phase names. Keep errors separate.
+- (NSString *)readProgress:(NSFileHandle *)handle {
+    NSDictionary *titles = @{
+        @"waiting": localized(@" Waiting…", @" 排队中…"),
+        @"checking": localized(@" Checking…", @" 正在检查…"),
+        @"uploading": localized(@" Uploading…", @" 正在上传…"),
+        @"opening": localized(@" Opening…", @" 正在打开…")
+    };
+    NSMutableString *errors = [NSMutableString string];
+    int fd = dup(handle.fileDescriptor);
+    FILE *stream = fd >= 0 ? fdopen(fd, "r") : NULL;
+    if (!stream) {
+        if (fd >= 0) close(fd);
+        [handle readDataToEndOfFile];
+        return nil;
+    }
+    char line[4096];
+    while (fgets(line, sizeof(line), stream)) {
+        @autoreleasepool {
+            NSString *text = [NSString stringWithUTF8String:line];
+            if ([text hasPrefix:@"OIG_PROGRESS "]) {
+                NSString *phase = [[text substringFromIndex:@"OIG_PROGRESS ".length]
+                    stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                NSString *title = titles[phase];
+                if (title) dispatch_async(dispatch_get_main_queue(), ^{
+                    self.status.button.title = title;
+                });
+            } else if (text && errors.length < 1500) {
+                [errors appendString:text];
+            }
+        }
+    }
+    fclose(stream);
+    return errors;
+}
+
 - (BOOL)applicationShouldOpenUntitledFile:(NSApplication *)app {
     if (!self.pending) {
         message(localized(@"Use Finder → Quick Actions → Open in Google to upload a Word, CSV, Excel or PowerPoint file to Google Drive. Changes stay in the cloud.",
@@ -49,7 +86,7 @@ static void message(NSString *text) {
         self.status = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
         self.status.button.image = [NSImage imageWithSystemSymbolName:@"icloud.and.arrow.up"
             accessibilityDescription:localized(@"Opening in Google Drive", @"正在 Google 云端硬盘中打开")];
-        self.status.button.title = localized(@" Opening…", @" 正在打开…");
+        self.status.button.title = localized(@" Preparing…", @" 正在准备…");
         self.status.button.imagePosition = NSImageLeft;
         self.status.button.toolTip = @"Open in Google for macOS";
     }
@@ -58,7 +95,7 @@ static void message(NSString *text) {
         NSTask *task = [NSTask new];
         task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/python3"];
         NSString *engine = [NSBundle.mainBundle pathForResource:@"engine" ofType:@"py"];
-        task.arguments = [@[@"-I", @"-B", engine ?: @"", @"--"] arrayByAddingObjectsFromArray:paths];
+        task.arguments = [@[@"-I", @"-B", engine ?: @"", @"--progress", @"--"] arrayByAddingObjectsFromArray:paths];
         task.standardInput = NSFileHandle.fileHandleWithNullDevice;
         task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
         NSPipe *errors = [NSPipe pipe];
@@ -66,9 +103,8 @@ static void message(NSString *text) {
         BOOL started = engine != nil && [task launchAndReturnError:nil];
         NSString *detail = nil;
         if (started) {
-            NSData *data = [errors.fileHandleForReading readDataToEndOfFile];
+            detail = [self readProgress:errors.fileHandleForReading];
             [task waitUntilExit];
-            detail = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!started || task.terminationStatus != 0) {
